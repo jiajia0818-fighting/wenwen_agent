@@ -2,7 +2,8 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-COPY agent_service.py drug_kb.json ./
+COPY agent_service.py ./
+COPY skills ./skills
 
 ENV PYTHONUNBUFFERED=1
 ENV PYTHON_AGENT_HOST=0.0.0.0

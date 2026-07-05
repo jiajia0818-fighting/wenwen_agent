@@ -1,7 +1,7 @@
 import json
 import os
-import re
 import sys
+import importlib.util
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 
 
 BASE_DIR = Path(__file__).resolve().parent
-KB_PATH = BASE_DIR / "drug_kb.json"
+SKILLS_DIR = BASE_DIR / "skills"
 
 
 @dataclass
@@ -78,177 +78,72 @@ class DeepSeekClient:
         return "我在呢。您可以把今天想说的话告诉我，我会帮您整理成家人容易读懂的记录。"
 
 
+class SkillBundle:
+    def __init__(self, name: str, path: Path):
+        self.name = name
+        self.path = path
+        self.instructions = self._read_optional(path / "SKILL.md")
+        self.references_path = path / "references"
+        self.script_path = path / "scripts" / "skill.py"
+
+    def read_reference(self, filename: str) -> str:
+        return self._read_optional(self.references_path / filename)
+
+    def read_json_reference(self, filename: str) -> Any:
+        content = self.read_reference(filename)
+        return json.loads(content) if content else None
+
+    def _read_optional(self, path: Path) -> str:
+        return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+class SkillLoader:
+    def __init__(self, skills_dir: Path = SKILLS_DIR):
+        self.skills_dir = skills_dir
+
+    def load(self, name: str, context: Dict[str, Any]) -> Any:
+        bundle = SkillBundle(name=name, path=self.skills_dir / name.replace("_", "-"))
+        if not bundle.script_path.exists():
+            raise FileNotFoundError(f"skill script not found: {bundle.script_path}")
+
+        module_name = f"wenwen_skill_{name}"
+        spec = importlib.util.spec_from_file_location(module_name, bundle.script_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load skill: {name}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        skill_context = dict(context)
+        skill_context["bundle"] = bundle
+        return module.create_skill(skill_context)
+
+
 class IntentRouter:
-    DRUG_KEYWORDS = ["药", "假药", "批准文号", "国药准字", "保健品", "说明书", "厂家", "有效期"]
+    def __init__(self, drug_keywords: List[str]):
+        self.drug_keywords = drug_keywords
 
     def route(self, request: AgentRequest) -> str:
         if request.image_url:
             return "drug_check"
-        if any(keyword in request.text for keyword in self.DRUG_KEYWORDS):
+        if any(keyword in request.text for keyword in self.drug_keywords):
             return "drug_check"
         return "chat"
-
-
-class ChatSkill:
-    def __init__(self, llm: DeepSeekClient):
-        self.llm = llm
-
-    def run(self, request: AgentRequest) -> AgentResponse:
-        reply = self.llm.chat([
-            {
-                "role": "system",
-                "content": (
-                    "你是微信小程序“问问”的家庭陪伴助手。"
-                    "语气温和、简短、适合中老年人阅读。"
-                    "不要给出诊断或高风险医疗结论。"
-                ),
-            },
-            {"role": "user", "content": request.text},
-        ])
-        return AgentResponse(skill="chat", message=reply, data={"safe": True})
-
-
-class DrugKnowledgeBase:
-    def __init__(self, path: Path = KB_PATH):
-        self.records = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
-
-    def find_by_approval_no(self, approval_no: str) -> Optional[Dict[str, Any]]:
-        normalized = approval_no.strip().upper()
-        for record in self.records:
-            if record["approval_no"].upper() == normalized:
-                return record
-        return None
-
-    def fuzzy_find(self, text: str) -> List[Dict[str, Any]]:
-        hits = []
-        for record in self.records:
-            fields = [record["name"], record["manufacturer"], record["approval_no"]] + record.get("keywords", [])
-            if any(field and field in text for field in fields):
-                hits.append(record)
-        return hits
-
-
-class OcrExtractor:
-    APPROVAL_PATTERN = re.compile(r"国药准字[HZSBTFJ]\d{8}", re.I)
-
-    def extract(self, request: AgentRequest) -> Dict[str, str]:
-        # Prototype:
-        # In production, replace this with OCR or multimodal model extraction.
-        # For now, text can include manually typed OCR content.
-        text = request.text or ""
-        approval_match = self.APPROVAL_PATTERN.search(text)
-        manufacturer = self._extract_after_label(text, ["厂家", "生产企业", "生产厂家"])
-        name = self._extract_after_label(text, ["药名", "名称", "品名"])
-        return {
-            "raw_text": text,
-            "approval_no": approval_match.group(0).upper() if approval_match else "",
-            "manufacturer": manufacturer,
-            "name": name,
-        }
-
-    def _extract_after_label(self, text: str, labels: List[str]) -> str:
-        for label in labels:
-            match = re.search(
-                label + r"[:：\s]*([^\n，,。；;]{2,30}?)(?=\s*(药名|名称|品名|厂家|生产企业|生产厂家|国药准字|$))",
-                text,
-            )
-            if match:
-                return match.group(1).strip()
-        return ""
-
-
-class DrugCheckSkill:
-    def __init__(self, llm: DeepSeekClient, kb: DrugKnowledgeBase):
-        self.llm = llm
-        self.kb = kb
-        self.ocr = OcrExtractor()
-
-    def run(self, request: AgentRequest) -> AgentResponse:
-        extracted = self.ocr.extract(request)
-        approval_no = extracted["approval_no"]
-        matched = self.kb.find_by_approval_no(approval_no) if approval_no else None
-        fuzzy_hits = self.kb.fuzzy_find(extracted["raw_text"]) if not matched else []
-        risk_level, findings = self._score(extracted, matched, fuzzy_hits)
-        message = self._explain(extracted, matched, risk_level, findings)
-        return AgentResponse(
-            skill="drug_check",
-            message=message,
-            data={
-                "risk_level": risk_level,
-                "extracted": extracted,
-                "matched": matched,
-                "fuzzy_hits": fuzzy_hits[:3],
-                "findings": findings,
-            },
-        )
-
-    def _score(
-        self,
-        extracted: Dict[str, str],
-        matched: Optional[Dict[str, Any]],
-        fuzzy_hits: List[Dict[str, Any]],
-    ) -> tuple:
-        findings = []
-
-        if not extracted["approval_no"]:
-            findings.append("没有识别到清晰的“国药准字”批准文号")
-            return "unknown", findings
-
-        if not matched:
-            findings.append("批准文号没有在当前知识库中匹配到")
-            if fuzzy_hits:
-                findings.append("药名或厂家存在相似记录，但批准文号未确认")
-            return "high_attention", findings
-
-        if extracted["manufacturer"] and extracted["manufacturer"] not in matched["manufacturer"]:
-            findings.append("包装上的厂家与知识库记录不完全一致")
-            return "medium_attention", findings
-
-        if extracted["name"] and extracted["name"] not in matched["name"]:
-            findings.append("包装上的药名与知识库记录不完全一致")
-            return "medium_attention", findings
-
-        findings.append("批准文号在知识库中有匹配记录")
-        return "low_attention", findings
-
-    def _explain(
-        self,
-        extracted: Dict[str, str],
-        matched: Optional[Dict[str, Any]],
-        risk_level: str,
-        findings: List[str],
-    ) -> str:
-        risk_text = {
-            "low_attention": "目前看信息匹配度较高，但仍不能仅凭图片断定一定是真药。",
-            "medium_attention": "有部分信息不一致，建议先不要服用，找药师或正规医院确认。",
-            "high_attention": "风险较高，建议不要服用，并保留包装和购买凭证。",
-            "unknown": "图片或文字信息不足，暂时无法判断，请补拍批准文号、厂家和药名。",
-        }[risk_level]
-
-        matched_text = ""
-        if matched:
-            matched_text = f"\n匹配记录：{matched['name']}，{matched['manufacturer']}，{matched['spec']}。"
-
-        return "\n".join([
-            risk_text,
-            matched_text,
-            "我看到的关键信息：",
-            f"- 批准文号：{extracted['approval_no'] or '未识别'}",
-            f"- 药名：{extracted['name'] or '未识别'}",
-            f"- 厂家：{extracted['manufacturer'] or '未识别'}",
-            "核验提示：",
-            *[f"- {item}" for item in findings],
-        ])
 
 
 class WenwenAgent:
     def __init__(self):
         llm = DeepSeekClient()
-        kb = DrugKnowledgeBase()
-        self.router = IntentRouter()
+        loader = SkillLoader()
+        context = {
+            "llm": llm,
+            "response_cls": AgentResponse,
+        }
+        drug_bundle = SkillBundle("drug_check", SKILLS_DIR / "drug-check")
+        drug_keywords = drug_bundle.read_json_reference("intent-keywords.json") or []
+        self.router = IntentRouter(drug_keywords)
         self.skills = {
-            "chat": ChatSkill(llm),
-            "drug_check": DrugCheckSkill(llm, kb),
+            "chat": loader.load("chat", context),
+            "drug_check": loader.load("drug_check", context),
         }
 
     def run(self, request: AgentRequest) -> AgentResponse:
