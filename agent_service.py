@@ -6,7 +6,9 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlparse
+from urllib.request import Request, urlopen
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -38,15 +40,36 @@ class AgentResponse:
 class DeepSeekClient:
     def __init__(self, api_key: Optional[str] = None):
         self.api_key = api_key or os.getenv("DEEPSEEK_API_KEY", "")
+        self.model = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+        self.base_url = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
 
     def chat(self, messages: List[Dict[str, str]]) -> str:
         if not self.api_key:
             return self._mock_reply(messages)
 
-        # Production note:
-        # Call DeepSeek API here from server side only.
-        # Keep API keys out of the Mini Program client.
-        return self._mock_reply(messages)
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": 0.4,
+            "max_tokens": 600,
+        }
+        request = Request(
+            f"{self.base_url.rstrip('/')}/chat/completions",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+
+        try:
+            with urlopen(request, timeout=20) as response:
+                result = json.loads(response.read().decode("utf-8"))
+            content = result.get("choices", [{}])[0].get("message", {}).get("content", "")
+            return content.strip() or self._mock_reply(messages)
+        except (HTTPError, URLError, TimeoutError, KeyError, IndexError, json.JSONDecodeError):
+            return self._mock_reply(messages)
 
     def _mock_reply(self, messages: List[Dict[str, str]]) -> str:
         user_message = messages[-1]["content"] if messages else ""
@@ -255,14 +278,16 @@ class AgentHttpHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "message": "unauthorized"}, status=401)
             return
 
+        parsed_url = urlparse(self.path)
+        query = parse_qs(parsed_url.query)
         length = int(self.headers.get("Content-Length", "0") or "0")
         raw_body = self.rfile.read(length).decode("utf-8") if length else "{}"
         try:
             body = json.loads(raw_body)
             request = AgentRequest(
-                text=body.get("text", ""),
-                image_url=body.get("image_url", ""),
-                user_id=body.get("user_id", ""),
+                text=body.get("text") or query.get("text", [""])[0],
+                image_url=body.get("image_url") or query.get("image_url", [""])[0],
+                user_id=body.get("user_id") or query.get("user_id", [""])[0],
             )
             response = self.agent.run(request).to_dict()
             self._send_json(response)
