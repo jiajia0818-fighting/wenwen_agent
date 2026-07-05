@@ -237,13 +237,15 @@ class AgentHttpHandler(BaseHTTPRequestHandler):
     agent = WenwenAgent()
 
     def do_GET(self) -> None:
-        if urlparse(self.path).path == "/health":
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        if path == "/" or path.endswith("/health"):
             self._send_json({"ok": True, "service": "wenwen-python-agent"})
             return
         self._send_json({"ok": False, "message": "not found"}, status=404)
 
     def do_POST(self) -> None:
-        if urlparse(self.path).path not in ["/agent", "/"]:
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        if path != "/" and not path.endswith("/agent"):
             self._send_json({"ok": False, "message": "not found"}, status=404)
             return
 
@@ -286,7 +288,7 @@ class AgentHttpHandler(BaseHTTPRequestHandler):
 
 def serve() -> None:
     host = os.getenv("PYTHON_AGENT_HOST", "0.0.0.0")
-    port = int(os.getenv("PORT") or os.getenv("PYTHON_AGENT_PORT", "8787"))
+    port = int(os.getenv("PYTHON_AGENT_PORT") or os.getenv("PORT") or "8787")
     server = ThreadingHTTPServer((host, port), AgentHttpHandler)
     print(f"wenwen-python-agent listening on http://{host}:{port}/agent")
     server.serve_forever()
