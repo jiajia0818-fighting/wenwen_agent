@@ -1,0 +1,17 @@
+[
+  {
+    "approval_no": "国药准字H20000001",
+    "name": "示例降压片",
+    "manufacturer": "北京示例制药有限公司",
+    "spec": "10mg*30片",
+    "keywords": ["降压", "高血压"]
+  },
+  {
+    "approval_no": "国药准字Z20190001",
+    "name": "示例养心丸",
+    "manufacturer": "杭州示例药业有限公司",
+    "spec": "每丸重9g",
+    "keywords": ["养心", "中成药"]
+  }
+]
+
